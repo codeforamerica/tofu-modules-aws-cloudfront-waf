@@ -51,7 +51,7 @@ resource "aws_acm_certificate_validation" "validation" {
 resource "aws_lb_listener_certificate" "origin" {
   # If the origin is an ALB, we need to attach our certificate to its listener
   # so that it properly negotiates TLS with the CloudFront "Host" header.
-  for_each = var.use_custom_origin ? toset([]) : toset(["this"])
+  for_each = local.service_alb_enabled ? toset(["this"]) : toset([])
 
   listener_arn    = data.aws_lb_listener.origin["this"].arn
   certificate_arn = aws_acm_certificate.subdomain.arn

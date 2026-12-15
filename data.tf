@@ -24,14 +24,20 @@ data "aws_cloudfront_response_headers_policy" "policy" {
   name = "Managed-SimpleCORS"
 }
 
+data "aws_cloudfront_origin_request_policy" "s3_cors" {
+  for_each = local.s3_enabled && var.cors != null ? toset(["this"]) : toset([])
+
+  name = "Managed-CORS-S3Origin"
+}
+
 data "aws_lb" "origin" {
-  for_each = var.use_custom_origin ? toset([]) : toset(["this"])
+  for_each = local.service_alb_enabled ? toset(["this"]) : toset([])
 
   arn = var.origin_alb_arn
 }
 
 data "aws_lb_listener" "origin" {
-  for_each = var.use_custom_origin ? toset([]) : toset(["this"])
+  for_each = local.service_alb_enabled ? toset(["this"]) : toset([])
 
   load_balancer_arn = var.origin_alb_arn
   port              = 443

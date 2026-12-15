@@ -6,42 +6,58 @@ resource "aws_cloudfront_distribution" "waf" {
   price_class     = "PriceClass_100"
   web_acl_id      = aws_wafv2_web_acl.waf.arn
 
-  origin {
-    domain_name         = local.origin_domain
-    origin_id           = local.origin_domain
-    connection_attempts = 3
-    connection_timeout  = 10
+  default_root_object = local.s3_enabled ? var.s3_origin.default_root_object : null
 
-    dynamic "custom_header" {
-      for_each = var.custom_headers
+  dynamic "origin" {
+    for_each = local.service_enabled ? toset(["this"]) : toset([])
 
-      content {
-        name  = custom_header.key
-        value = custom_header.value
+    content {
+      domain_name         = local.origin_domain
+      origin_id           = local.origin_domain
+      connection_attempts = 3
+      connection_timeout  = 10
+
+      dynamic "custom_header" {
+        for_each = var.custom_headers
+
+        content {
+          name  = custom_header.key
+          value = custom_header.value
+        }
+      }
+
+      dynamic "custom_origin_config" {
+        for_each = var.use_custom_origin ? toset(["this"]) : toset([])
+
+        content {
+          http_port                = 80
+          https_port               = 443
+          origin_keepalive_timeout = 5
+          origin_protocol_policy   = "https-only"
+          origin_read_timeout      = 30
+          origin_ssl_protocols     = ["TLSv1.2"]
+        }
+      }
+
+      dynamic "vpc_origin_config" {
+        for_each = var.use_custom_origin ? toset([]) : toset(["this"])
+
+        content {
+          origin_keepalive_timeout = 5
+          origin_read_timeout      = 30
+          vpc_origin_id            = aws_cloudfront_vpc_origin.this["this"].id
+        }
       }
     }
+  }
 
-    dynamic "custom_origin_config" {
-      for_each = var.use_custom_origin ? toset(["this"]) : toset([])
+  dynamic "origin" {
+    for_each = local.s3_enabled ? toset(["this"]) : toset([])
 
-      content {
-        http_port                = 80
-        https_port               = 443
-        origin_keepalive_timeout = 5
-        origin_protocol_policy   = "https-only"
-        origin_read_timeout      = 30
-        origin_ssl_protocols     = ["TLSv1.2"]
-      }
-    }
-
-    dynamic "vpc_origin_config" {
-      for_each = var.use_custom_origin ? toset([]) : toset(["this"])
-
-      content {
-        origin_keepalive_timeout = 5
-        origin_read_timeout      = 30
-        vpc_origin_id            = aws_cloudfront_vpc_origin.this["this"].id
-      }
+    content {
+      domain_name              = var.s3_origin.bucket_regional_domain_name
+      origin_id                = local.s3_origin_id
+      origin_access_control_id = aws_cloudfront_origin_access_control.s3["this"].id
     }
   }
 
@@ -52,17 +68,36 @@ resource "aws_cloudfront_distribution" "waf" {
   }
 
   default_cache_behavior {
-    allowed_methods  = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
-    cached_methods   = ["GET", "HEAD"]
-    target_origin_id = local.origin_domain
+    # Static content from S3 is read-only; preflight requests are only allowed
+    # (and cached) when CORS is configured.
+    allowed_methods = (local.s3_enabled
+      ? (var.cors == null ? ["GET", "HEAD"] : ["GET", "HEAD", "OPTIONS"])
+      : ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
+    )
+    cached_methods = (local.s3_enabled && var.cors != null
+      ? ["GET", "HEAD", "OPTIONS"]
+      : ["GET", "HEAD"]
+    )
+    target_origin_id = local.default_origin_id
     compress         = true
-    default_ttl      = 0
-    max_ttl          = 0
-    min_ttl          = 0
 
-    cache_policy_id            = data.aws_cloudfront_cache_policy.policy.id
-    origin_request_policy_id   = data.aws_cloudfront_origin_request_policy.policy.id
-    response_headers_policy_id = data.aws_cloudfront_response_headers_policy.policy.id
+    # TTLs for S3 come from the cache policy.
+    default_ttl = local.s3_enabled ? null : 0
+    max_ttl     = local.s3_enabled ? null : 0
+    min_ttl     = local.s3_enabled ? null : 0
+
+    cache_policy_id = (local.s3_enabled
+      ? aws_cloudfront_cache_policy.s3["this"].id
+      : data.aws_cloudfront_cache_policy.policy.id
+    )
+    origin_request_policy_id = (local.s3_enabled
+      ? (var.cors == null ? null : data.aws_cloudfront_origin_request_policy.s3_cors["this"].id)
+      : data.aws_cloudfront_origin_request_policy.policy.id
+    )
+    response_headers_policy_id = (var.cors != null
+      ? aws_cloudfront_response_headers_policy.cors["this"].id
+      : (local.s3_enabled ? null : data.aws_cloudfront_response_headers_policy.policy.id)
+    )
 
     viewer_protocol_policy = "redirect-to-https"
   }
@@ -74,7 +109,7 @@ resource "aws_cloudfront_distribution" "waf" {
       path_pattern           = ordered_cache_behavior.value.path_pattern
       allowed_methods        = ["GET", "HEAD"]
       cached_methods         = ["GET", "HEAD"]
-      target_origin_id       = local.origin_domain
+      target_origin_id       = local.default_origin_id
       viewer_protocol_policy = "redirect-to-https"
       min_ttl                = 0
       default_ttl            = 0
@@ -85,6 +120,28 @@ resource "aws_cloudfront_distribution" "waf" {
         event_type   = "viewer-request"
         function_arn = ordered_cache_behavior.value.function_arn
       }
+    }
+  }
+
+  # When S3 is the default origin, route the service origin by path. This comes
+  # after the redirect behaviors so that they keep precedence.
+  dynamic "ordered_cache_behavior" {
+    for_each = local.s3_enabled && local.service_enabled ? toset(["this"]) : toset([])
+
+    content {
+      path_pattern     = var.s3_origin.service_path_pattern
+      allowed_methods  = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
+      cached_methods   = ["GET", "HEAD"]
+      target_origin_id = local.origin_domain
+      compress         = true
+      default_ttl      = 0
+      max_ttl          = 0
+      min_ttl          = 0
+
+      cache_policy_id            = data.aws_cloudfront_cache_policy.policy.id
+      origin_request_policy_id   = data.aws_cloudfront_origin_request_policy.policy.id
+      response_headers_policy_id = data.aws_cloudfront_response_headers_policy.policy.id
+      viewer_protocol_policy     = "redirect-to-https"
     }
   }
 
@@ -113,7 +170,7 @@ resource "terraform_data" "origin_alb" {
 }
 
 resource "aws_cloudfront_vpc_origin" "this" {
-  for_each = var.use_custom_origin ? toset([]) : toset(["this"])
+  for_each = local.service_alb_enabled ? toset(["this"]) : toset([])
 
   vpc_origin_endpoint_config {
     name                   = local.prefix
