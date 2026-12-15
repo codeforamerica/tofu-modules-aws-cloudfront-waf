@@ -32,6 +32,50 @@ variable "certificate_sans" {
   default     = []
 }
 
+variable "cors" {
+  type = object({
+    allow_origins     = list(string)
+    allow_methods     = optional(list(string), ["GET", "HEAD"])
+    allow_headers     = optional(list(string), ["*"])
+    expose_headers    = optional(list(string), [])
+    max_age           = optional(number, 600)
+    allow_credentials = optional(bool, false)
+    origin_override   = optional(bool, true)
+  })
+  description = <<-EOT
+    CORS configuration for the default cache behavior, applied with a custom
+    response headers policy. When unset, the AWS managed `SimpleCORS` policy is
+    used. `allow_origins` may contain `"*"` unless `allow_credentials` is
+    `true`. `origin_override` controls whether these headers replace any CORS
+    headers sent by the origin.
+    EOT
+  default     = null
+
+  validation {
+    condition     = var.cors == null || length(var.cors.allow_origins) > 0
+    error_message = "cors.allow_origins must contain at least one origin."
+  }
+
+  validation {
+    condition = var.cors == null || alltrue([
+      for m in var.cors.allow_methods :
+      contains(["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE", "ALL"], m)
+    ])
+    error_message = <<-EOT
+      cors.allow_methods must only contain GET, HEAD, OPTIONS, PUT, POST, PATCH,
+      DELETE, or ALL.
+      EOT
+  }
+
+  validation {
+    condition = (var.cors == null
+      || !var.cors.allow_credentials
+      || !contains(var.cors.allow_origins, "*")
+    )
+    error_message = "cors.allow_credentials can not be combined with a wildcard (\"*\") origin."
+  }
+}
+
 variable "custom_headers" {
   type        = map(string)
   description = "Custom headers to send to the origin."
@@ -104,15 +148,18 @@ variable "origin_alb_arn" {
   type        = string
   description = <<-EOT
     ARN of the Application Load Balancer this deployment will point to. Required
-    unless `use_custom_origin` is set to `true`.
+    unless `use_custom_origin` is set to `true` or `s3_origin` is set.
     EOT
   default     = null
 
   validation {
-    condition     = var.use_custom_origin || (var.origin_alb_arn != null && var.origin_alb_arn != "")
+    condition = (var.use_custom_origin
+      || var.s3_origin != null
+      || (var.origin_alb_arn != null && var.origin_alb_arn != "")
+    )
     error_message = <<-EOT
       origin_alb_arn must be set to a non-empty value unless use_custom_origin
-      is true.
+      is true or s3_origin is set.
       EOT
   }
 }
@@ -241,6 +288,42 @@ variable "request_policy" {
       Invalid request policy. See
       https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-origin-request-policies.html
       EOT
+  }
+}
+
+variable "s3_origin" {
+  type = object({
+    bucket_arn                  = string
+    bucket_regional_domain_name = string
+    default_root_object         = optional(string, null)
+    service_path_pattern        = optional(string, "/api/*")
+    cache = optional(object({
+      min_ttl     = optional(number, 0)
+      default_ttl = optional(number, 86400)
+      max_ttl     = optional(number, 31536000)
+    }), {})
+  })
+  description = <<-EOT
+    Serve static content from a private S3 bucket using Origin Access Control.
+    When set, S3 becomes the default origin and the service origin (ALB or
+    custom domain), if configured, is routed at `service_path_pattern` with
+    caching disabled. `cache` sets the TTLs, in seconds, for the S3 behavior.
+    The bucket is not managed by this module; apply the
+    `s3_bucket_policy_statement` output to the bucket's policy.
+    EOT
+  default     = null
+
+  validation {
+    condition = (var.s3_origin == null
+      || (var.s3_origin.cache.min_ttl <= var.s3_origin.cache.default_ttl
+      && var.s3_origin.cache.default_ttl <= var.s3_origin.cache.max_ttl)
+    )
+    error_message = "s3_origin.cache TTLs must satisfy min_ttl <= default_ttl <= max_ttl."
+  }
+
+  validation {
+    condition     = var.s3_origin == null || startswith(var.s3_origin.service_path_pattern, "/")
+    error_message = "s3_origin.service_path_pattern must start with \"/\"."
   }
 }
 
