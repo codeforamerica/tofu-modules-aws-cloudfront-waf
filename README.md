@@ -195,13 +195,14 @@ webhooks_priority = 100
 | log_bucket               | Domain name of the S3 bucket to send logs to.                                                                                                                                                                       | `string`       | n/a               | yes         |
 | log_group                | CloudWatch log group to send WAF logs to.                                                                                                                                                                           | `string`       | n/a               | yes         |
 | project                  | Project that these resources are supporting.                                                                                                                                                                        | `string`       | n/a               | yes         |
-| origin_alb_arn           | ARN of the Application Load Balancer this deployment will point to. Required unless `use_custom_origin` is set to `true`.                                                                                           | `string`       | n/a               | conditional |
+| origin_alb_arn           | ARN of the Application Load Balancer this deployment will point to. Required unless `use_custom_origin` is `true` or `s3_origin` is set.                                                                            | `string`       | n/a               | conditional |
 | certificate_domain       | Domain for the imported certificate, if different from the endpoint. Used in conjunction with `certificate_imported`.                                                                                               | `string`       | `null`            | no          |
 | certificate_imported     | Whether the certificate is imported or managed by ACM.                                                                                                                                                              | `bool`         | `false`           | no          |
-| certificate_sans         | Additional ACM subject alternative names such as `["*.example.org"]` for hostnames beyond the primary FQDN. Duplicates of the primary name are ignored. Only used when `certificate_imported` is `false`.         | `list(string)` | `[]`              | no          |
+| certificate_sans         | Additional ACM subject alternative names such as `["*.example.org"]` for hostnames beyond the primary FQDN. Duplicates of the primary name are ignored. Only used when `certificate_imported` is `false`.           | `list(string)` | `[]`              | no          |
+| [cors]                   | CORS configuration for the default cache behavior, applied with a custom response headers policy. Replaces the managed `SimpleCORS` policy when set.                                                                | `object`       | `null`            | no          |
 | [custom_headers]         | Custom headers to send to the origin.                                                                                                                                                                               | `map(string)`  | `{}`              | no          |
 | environment              | The environment for the deployment.                                                                                                                                                                                 | `string`       | `"development"`   | no          |
-| extra_aliases            | Additional CloudFront alternate domain names beyond the primary FQDN, such as `["*.example.org"]`. Must be covered by the viewer certificate.                                         | `list(string)` | `[]`              | no          |
+| extra_aliases            | Additional CloudFront alternate domain names beyond the primary FQDN, such as `["*.example.org"]`. Must be covered by the viewer certificate.                                                                       | `list(string)` | `[]`              | no          |
 | hosted_zone_id           | ID of the hosted zone for the domain, leave empty to have this module look it up.                                                                                                                                   | `string`       | `null`            | no          |
 | [ip_set_rules]           | Custom IP Set rules for the WAF                                                                                                                                                                                     | `map(object)`  | `{}`              | no          |
 | redacted_headers         | Headers to redact from logs. Keys are the header names, and values are the action to take. Valid actions are `"HASH"` and `"SUBSTITUTION"`.                                                                         | `map(string)`  | `{sane defaults}` | no          |
@@ -212,6 +213,7 @@ webhooks_priority = 100
 | request_policy           | Managed request policy to associate with the distribution. See the [managed policies][managed-policies] for valid values.                                                                                           | `string`       | `"AllViewer"`     | no          |
 | subdomain                | Subdomain for the distribution. Defaults to the environment.                                                                                                                                                        | `string`       | n/a               | no          |
 | tags                     | Optional tags to be applied to all resources.                                                                                                                                                                       | `map(string)`  | `{}`              | no          |
+| [s3_origin]              | Serve static content from a private S3 bucket using Origin Access Control. S3 becomes the default origin, and any service origin is routed at a path pattern.                                                       | `object`       | `null`            | no          |
 | [upload_paths]           | Optional paths to allow uploads to.                                                                                                                                                                                 | `list(object)` | `[]`              | no          |
 | upload_rules_capacity    | Capacity for the upload rules group. Attempts to determine the capacity if left empty.                                                                                                                              | `number`       | `null`            | no          |
 | use_custom_origin        | Use a custom origin configuration instead of an ALB origin. When set to `true`, a custom origin is used and `origin_alb_arn` is not required; when set to `false`, an ALB is used and `origin_alb_arn` must be set. | `bool`         | `false`           | no          |
@@ -369,6 +371,90 @@ module "cloudfront_waf" {
 | path_pattern | CloudFront path pattern to match (e.g. `/old-path*`).                          | `string` | n/a     | yes      |
 | function_arn | ARN of the CloudFront function to fire on `viewer-request` for matching paths. | `string` | n/a     | yes      |
 
+### s3_origin
+
+To serve static content, such as a compiled frontend, from a private S3 bucket,
+set `s3_origin`. The module creates an [Origin Access Control][oac] and a cache
+policy, and makes S3 the default origin. If you also provide an origin ALB (or
+a custom origin), it is routed at `service_path_pattern` (default `/api/*`) with
+caching disabled. Omit the ALB for an S3-only distribution.
+
+```hcl
+module "cloudfront_waf" {
+  source = "github.com/codeforamerica/tofu-modules-aws-cloudfront-waf?ref=2.9.0"
+
+  project        = "my-project"
+  environment    = "staging"
+  domain         = "my-project.org"
+  log_bucket     = module.logging.bucket
+  log_group      = module.logging.log_group
+  origin_alb_arn = aws_lb.service.arn
+
+  s3_origin = {
+    bucket_arn                  = aws_s3_bucket.ui.arn
+    bucket_regional_domain_name = aws_s3_bucket.ui.bucket_regional_domain_name
+    default_root_object         = "index.html"
+
+    cache = {
+      default_ttl = 3600
+    }
+  }
+}
+```
+
+The module does not manage your bucket. Add the `s3_bucket_policy_statement`
+output to the bucket's policy so CloudFront can read objects:
+
+```hcl
+resource "aws_s3_bucket_policy" "ui" {
+  bucket = aws_s3_bucket.ui.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [module.cloudfront_waf.s3_bucket_policy_statement]
+  })
+}
+```
+
+> [!NOTE]
+> If the bucket is encrypted with a customer managed KMS key, the key policy
+> must also allow the `cloudfront.amazonaws.com` service principal to
+> `kms:Decrypt`, scoped to the `distribution_arn` output.
+
+| Name                        | Description                                                                                              | Type     | Default    | Required |
+|-----------------------------|----------------------------------------------------------------------------------------------------------|----------|------------|----------|
+| bucket_arn                  | ARN of the S3 bucket.                                                                                    | `string` | n/a        | yes      |
+| bucket_regional_domain_name | Regional domain name of the S3 bucket.                                                                   | `string` | n/a        | yes      |
+| default_root_object         | Object to serve for requests to the root of the distribution, such as `index.html`.                      | `string` | `null`     | no       |
+| service_path_pattern        | Path pattern routed to the service origin when one is configured.                                        | `string` | `"/api/*"` | no       |
+| cache                       | TTLs, in seconds, for the S3 behavior: `min_ttl` (`0`), `default_ttl` (`86400`), `max_ttl` (`31536000`). | `object` | `{}`       | no       |
+
+### cors
+
+By default, the module applies the managed `SimpleCORS` response headers policy.
+To control CORS yourself, set `cors`. The module creates a custom response
+headers policy for the default cache behavior. When used with `s3_origin`,
+`Origin` is added to the cache key and preflight (`OPTIONS`) requests are
+allowed, so each origin receives its own CORS headers.
+
+```hcl
+cors = {
+  allow_origins  = ["https://app.example.org"]
+  allow_methods  = ["GET", "HEAD"]
+  expose_headers = ["ETag"]
+  max_age        = 3600
+}
+```
+
+| Name              | Description                                                                                            | Type           | Default           | Required |
+|-------------------|--------------------------------------------------------------------------------------------------------|----------------|-------------------|----------|
+| allow_origins     | Origins allowed to make cross-origin requests. May include `"*"` unless `allow_credentials` is `true`. | `list(string)` | n/a               | yes      |
+| allow_methods     | Allowed methods: `GET`, `HEAD`, `OPTIONS`, `PUT`, `POST`, `PATCH`, `DELETE`, or `ALL`.                 | `list(string)` | `["GET", "HEAD"]` | no       |
+| allow_headers     | Allowed request headers.                                                                               | `list(string)` | `["*"]`           | no       |
+| expose_headers    | Response headers exposed to the browser.                                                               | `list(string)` | `[]`              | no       |
+| max_age           | How long, in seconds, browsers may cache preflight results.                                            | `number`       | `600`             | no       |
+| allow_credentials | Whether to allow credentials (cookies, authorization headers).                                         | `bool`         | `false`           | no       |
+| origin_override   | Whether these headers replace CORS headers sent by the origin.                                         | `bool`         | `true`            | no       |
+
 ### upload_paths
 
 The [AWSManagedRulesCommonRuleSet][rules-common] rule group, by default, will
@@ -505,6 +591,11 @@ will be allowed through.
 | Name                        | Description                                                                                        |
 |-----------------------------|----------------------------------------------------------------------------------------------------|
 | application_integration_url | URL for the AWS WAF application integration SDK (CAPTCHA/Challenge JavaScript API) for token minting. |
+| distribution_arn            | CloudFront distribution ARN, for granting the distribution access to other resources such as a KMS key. |
+| distribution_domain_name    | CloudFront distribution domain name.                                                               |
+| distribution_hosted_zone_id | Route53 hosted zone ID for CloudFront alias records.                                               |
+| distribution_id             | CloudFront distribution ID.                                                                        |
+| s3_bucket_policy_statement  | Bucket policy statement allowing the distribution to read the S3 origin. `null` without `s3_origin`. |
 
 [acm]: https://aws.amazon.com/certificate-manager/
 
@@ -513,6 +604,8 @@ will be allowed through.
 [badge-release]: https://img.shields.io/github/v/release/codeforamerica/tofu-modules-aws-cloudfront-waf?logo=github&label=Latest%20Release
 
 [cloudfront-headers]: https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/add-origin-custom-headers.html#add-origin-custom-headers-denylist
+
+[cors]: #cors
 
 [constraints]: https://docs.aws.amazon.com/waf/latest/APIReference/API_ByteMatchStatement.html
 
@@ -527,6 +620,8 @@ will be allowed through.
 [ip-rules]: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-ipset-match.html
 
 [ip_set_rules]: #ip_set_rules
+
+[oac]: https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html
 
 [latest-release]: https://github.com/codeforamerica/tofu-modules-aws-cloudfront-waf/releases/latest
 
@@ -553,6 +648,8 @@ will be allowed through.
 [rules-changelog]: https://docs.aws.amazon.com/waf/latest/developerguide/aws-managed-rule-groups-changelog.html
 
 [rules-sqli]: https://docs.aws.amazon.com/waf/latest/developerguide/aws-managed-rule-groups-use-case.html#aws-managed-rule-groups-use-case-sql-db
+
+[s3_origin]: #s3_origin
 
 [upload_paths]: #upload_paths
 
